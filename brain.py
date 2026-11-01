@@ -1264,6 +1264,14 @@ def cmd_link(args) -> int:
     try:
         conn.execute("INSERT INTO memory_links(src_id, dst_id, kind) VALUES (?, ?, ?)",
                      (src["id"], dst["id"], args.kind))
+        if args.kind == "superseded_by" and _schema_flags(conn)["invalid_at"]:
+            # src is the OLD fact: stop it ranking (same effect as `brain invalidate`)
+            cur = conn.execute(
+                "UPDATE memories SET invalid_at = datetime('now'), superseded_by = ? "
+                "WHERE id = ? AND invalid_at IS NULL", (args.dst, src["id"]))
+            if cur.rowcount:
+                log_alteration(conn, args.src, "invalidate",
+                               delta=f"superseded_by {args.dst}", reason="brain link")
         conn.commit()
         print(f"linked {args.src} --[{args.kind}]--> {args.dst}")
         return 0
