@@ -313,18 +313,22 @@ default to `~/brain.db`.
 
 ## MCP server
 
-An MCP server wrapper exposing brain as 6 tools over stdio (default) or
+An MCP server wrapper exposing brain as 9 tools over stdio (default, recommended:
+`claude mcp add brain -- uv run --directory /path/to/brain-cli/mcp brain-mcp`) or
 streamable-http (`BRAIN_MCP_TRANSPORT=http`) lives in `mcp/` — see
 [mcp/README.md](mcp/README.md) for setup and run instructions.
 
 | Tool | Purpose |
 | --- | --- |
+| `brain_remember` | Safe save: reconcile first. Returns `saved`, `known` (duplicate) or `needs_decision` (similar memory exists, with a packet). Lifecycle: remember -> update/supersede -> invalidate. |
+| `brain_update` | Append to or replace an existing memory instead of duplicating it. |
+| `brain_invalidate` | Mark a memory no longer true (optionally `superseded_by` a newer uid); never deletes; `undo` restores. |
 | `brain_save` | Store a durable fact (`type` one of learning, decision, bug, snippet, note, task, person, project). `content` is the WHY, `abstract` is the one-line summary `brain_context` injects. Duplicate title+content returns the existing uid unless `force=true`. |
 | `brain_search` | Search by meaning and keyword together (BM25 + embeddings, fused RRF). Matches half-remembered phrasing, not just exact words. Returns uid + title + a 300-char snippet; filter with `type`, `project`, `since_days`, `include_invalid`, `as_of`. |
 | `brain_get` | Fetch one memory in full by uid, with tags, project, anchor, and invalidated/superseded status. Reading also feeds search ranking, so prefer it over re-searching. |
 | `brain_context` | Compact, token-budgeted briefing (one-line abstracts) of everything relevant to a topic, plus pinned always-on facts. Call once at the start of work; `budget` (default 2000) hard-caps the token spend. |
-| `brain_link` | Record a typed relationship between two memories by uid: `cites`, `caused_by`, `fixed_by`, `superseded_by`, `blocks`, `related_to`, `duplicate_of`. Re-linking an existing pair is a no-op. |
-| `brain_feedback` | Signal that a memory was genuinely useful (`up`) or misleading (`down`), adjusting its search ranking. A factually wrong memory should instead be superseded via `brain_save` + `brain_link(kind="superseded_by")`. |
+| `brain_link` | Record a typed relationship between two memories by uid: `cites`, `caused_by`, `fixed_by`, `superseded_by`, `blocks`, `related_to`, `duplicate_of`. `superseded_by` also invalidates the old memory. Re-linking an existing pair is a no-op. |
+| `brain_feedback` | Signal that a memory was genuinely useful (`up`) or misleading (`down`), adjusting its search ranking. A factually wrong memory should instead be superseded: `brain_remember` the fix, then `brain_invalidate(old, superseded_by=new)`. |
 
 ## Roadmap
 

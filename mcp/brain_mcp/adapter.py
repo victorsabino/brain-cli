@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import gc
 import io
 import os
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -132,6 +132,23 @@ def ns_link(src: str, dst: str, kind: str) -> argparse.Namespace:
     return argparse.Namespace(src=src, dst=dst, kind=kind)
 
 
+def ns_reconcile(**kw) -> argparse.Namespace:
+    base = dict(type="note", title="", content="", project="", tags=[],
+                abstract=None, identity=None, anchor=None, auto=True,
+                no_embed=False, no_semantic=False)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def ns_update(uid: str, append=None, replace=None, abstract=None, reason=None) -> argparse.Namespace:
+    return argparse.Namespace(uid=uid, append=append, replace=replace,
+                              abstract=abstract, reason=reason)
+
+
+def ns_invalidate(uid: str, reason=None, superseded_by=None, undo=False) -> argparse.Namespace:
+    return argparse.Namespace(uid=uid, reason=reason, superseded_by=superseded_by, undo=undo)
+
+
 def ns_feedback(uid: str, signal: str, note: str | None = None) -> argparse.Namespace:
     return argparse.Namespace(uid=uid, signal=signal, note=note)
 
@@ -141,26 +158,43 @@ def ns_feedback(uid: str, signal: str, note: str | None = None) -> argparse.Name
 # ────────────────────────────────────────────────────────────────────────────
 
 
+_RUN_LOCK = threading.Lock()
+
+
 def _run(fn: Callable[[Any], int], ns: argparse.Namespace) -> tuple[int, str, str]:
     """Call a brain.py cmd_* function with stdout/stderr captured.
 
     In an MCP stdio server, real stdout IS the JSON-RPC channel — an
     unguarded cmd_* call would corrupt the protocol stream. This is the only
     place cmd_* functions may be invoked from.
+
+    redirect_stdout swaps the process-global sys.stdout and FastMCP runs sync
+    tools in a threadpool, so the whole call is serialized under a lock.
+    Connections that cmd_* functions open and never close are tracked and
+    closed explicitly in `finally` (releases the WAL write lock).
     """
+    brain = get_brain()
     out, err = io.StringIO(), io.StringIO()
-    try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = fn(ns)
-    except SystemExit as e:  # connect() when brain.db is missing
-        raise BrainUnavailable(str(e.code)) from None
-    finally:
-        # cmd_* functions open their own sqlite3.Connection via brain.connect()
-        # and never explicitly close it. On some error paths (e.g. cmd_link's
-        # IntegrityError branch) that connection is left holding an
-        # uncommitted transaction with no conn.commit()/rollback()/close() —
-        # relying on CPython refcounting to finalize it promptly. Force a
-        # collection so the WAL write lock is released before the next
-        # brain.connect() call in the same process, instead of racing it.
-        gc.collect()
+    opened: list = []
+    with _RUN_LOCK:
+        real_connect = brain.connect
+
+        def tracking_connect(*a, **kw):
+            conn = real_connect(*a, **kw)
+            opened.append(conn)
+            return conn
+
+        brain.connect = tracking_connect
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = fn(ns)
+        except SystemExit as e:  # connect() when brain.db is missing
+            raise BrainUnavailable(str(e.code)) from None
+        finally:
+            brain.connect = real_connect
+            for conn in opened:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - already closed by cmd_*
+                    pass
     return rc, out.getvalue(), err.getvalue()

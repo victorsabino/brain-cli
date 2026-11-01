@@ -38,3 +38,18 @@ jobs:
           python scripts/eval_reachability.py --db /tmp/fixture.db \
             --probes tests/fixtures/probes_synthetic.jsonl \
             --no-semantic --min-recall5 0.95 --min-recall5-vague 0.90
+
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: MCP tests (incl. bearer-auth guard)
+        working-directory: mcp
+        run: uv run --with pytest python -m pytest tests -q
