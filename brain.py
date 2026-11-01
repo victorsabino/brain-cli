@@ -837,8 +837,9 @@ def _build_filters(conn: sqlite3.Connection, args, soft_project: bool = False) -
     """
     sql, params = "", []
     if getattr(args, "type", None):
-        sql += f" AND m.canonical_type IN ({','.join('?' * len(args.type))})"
-        params.extend(canonical_type(conn, t) for t in args.type)
+        types = [args.type] if isinstance(args.type, str) else list(args.type)
+        sql += f" AND m.canonical_type IN ({','.join('?' * len(types))})"
+        params.extend(canonical_type(conn, t) for t in types)
     # soft_project (search/context): --project is a ranking boost plus global
     # facts, not a wall; --strict restores the hard filter.
     if getattr(args, "project", None) and not (soft_project and not getattr(args, "strict", False)):
