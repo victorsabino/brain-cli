@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 
 from conftest import run_brain
 
@@ -15,7 +16,8 @@ def _save(db, title, content="body text here", **kw):
     args = ["save", "--type", kw.pop("type", "note"), "--title", title, "--content", content]
     for k, v in kw.items():
         args += [f"--{k.replace('_', '-')}", v]
-    r = run_brain(db, *args)
+    # BRAIN_ALLOW_SECRETS: tests seed "legacy" rows that already hold secrets.
+    r = run_brain(db, *args, env_extra={"BRAIN_ALLOW_SECRETS": "1"})
     assert r.returncode == 0, r.stderr
     return r.stdout.strip()
 
@@ -454,6 +456,24 @@ def test_secrets_extract_moves_value_to_env_and_references_it(db, tmp_path):
     got = run_brain(db, "get", uid).stdout
     assert FAKE_AWS not in got
     assert "${AWS_ACCESS_KEY_ID_1}" in got
+
+
+def test_save_redacts_and_extract_scrubs_history(db, tmp_path):
+    """Privacy/erasure: new saves never store a secret, and --extract leaves no
+    copy in memory_versions or alterations.delta."""
+    r = run_brain(db, "save", "--type=note", "--title=fresh", "--no-embed",
+                  "--content", f"token {FAKE_GH} here")
+    assert r.returncode == 0
+    assert FAKE_GH not in run_brain(db, "get", r.stdout.strip()).stdout
+    envf = tmp_path / "secrets.env"
+    uid = _save(db, "legacy", f"key {FAKE_AWS} here")
+    run_brain(db, "update", uid, "--replace", f"key {FAKE_AWS} v2",
+              env_extra={"BRAIN_ALLOW_SECRETS": "1"})
+    run_brain(db, "secrets", "--extract", "--env-file", str(envf), "--no-embed")
+    raw = sqlite3.connect(db)
+    for sql in ("SELECT content FROM memory_versions", "SELECT delta FROM alterations"):
+        assert all(FAKE_AWS not in (x or "") for (x,) in raw.execute(sql))
+    assert FAKE_AWS.encode() not in Path(db).read_bytes()
 
 
 def test_secrets_same_value_gets_one_var(db, tmp_path):
