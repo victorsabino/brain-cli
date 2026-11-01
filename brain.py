@@ -2045,9 +2045,12 @@ def ensure_review_table(conn: sqlite3.Connection) -> None:
 def _review_insert(conn: sqlite3.Connection, candidate: dict, packet: dict) -> None:
     """Queue one ambiguous candidate. Does NOT commit — harvest commits it in
     the same transaction as the watermark."""
+    # Queued candidates are raw transcript text: redact like `save` does, or the
+    # review queue becomes a plaintext secret store.
+    cand_json = _redact_secrets(json.dumps(candidate, ensure_ascii=False, default=str))[0]
+    packet_json = _redact_secrets(json.dumps(packet, ensure_ascii=False, default=str))[0]
     conn.execute("INSERT INTO review_queue(candidate, packet) VALUES (?, ?)",
-                 (json.dumps(candidate, ensure_ascii=False, default=str),
-                  json.dumps(packet, ensure_ascii=False, default=str)))
+                 (cand_json, packet_json))
 
 
 def _review_import_jsonl(conn: sqlite3.Connection, path: Path) -> int:
@@ -2844,6 +2847,12 @@ def cmd_secrets(args) -> int:
                          "WHERE delta LIKE '%' || ? || '%'", (val, ref, val))
         except sqlite3.OperationalError:
             pass  # alterations table absent on very old DBs
+        try:
+            conn.execute("UPDATE review_queue SET candidate = replace(candidate, ?, ?), "
+                         "packet = replace(packet, ?, ?) WHERE candidate LIKE '%' || ? || '%' "
+                         "OR packet LIKE '%' || ? || '%'", (val, ref, val, ref, val, val))
+        except sqlite3.OperationalError:
+            pass  # review_queue table absent
     conn.commit()
     # Reclaim freed pages / WAL so the plaintext is not left on disk.
     try:
