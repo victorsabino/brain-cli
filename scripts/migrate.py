@@ -394,6 +394,14 @@ def setup_vec_extension(conn: sqlite3.Connection) -> bool:
                 embedding FLOAT[384] distance_metric=cosine
             )
         """)
+        # Embedding provenance marker (model + chunk scheme). Existing vectors with
+        # no marker were built by the legacy MiniLM + char chunker: record that
+        # explicitly so switching BRAIN_EMBED_MODEL is detected (doctor flags it).
+        conn.execute("CREATE TABLE IF NOT EXISTS embed_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        has_marker = conn.execute("SELECT 1 FROM embed_meta WHERE key='embed_model'").fetchone()
+        if not has_marker and conn.execute("SELECT 1 FROM memory_chunks LIMIT 1").fetchone():
+            conn.execute("INSERT INTO embed_meta VALUES ('embed_model', 'paraphrase-multilingual-MiniLM-L12-v2')")
+            conn.execute("INSERT INTO embed_meta VALUES ('chunk_scheme', 'chars')")
         conn.commit()
         return True
     except Exception as e:

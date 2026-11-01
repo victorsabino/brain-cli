@@ -44,14 +44,33 @@ LINK_KINDS = {"cites", "caused_by", "fixed_by", "superseded_by", "blocks", "rela
 # Search/embedding tuning.
 RRF_K = 60          # reciprocal-rank-fusion constant (standard)
 CHUNK_CAP = 64      # max chunks per memory; chunk rowid = memory_id * CHUNK_CAP + idx
-CHUNK_TARGET = 500  # soft chunk size (chars) — fits the 128-token embed window
-CHUNK_HARD = 900    # hard split for pathological paragraphs
+CHUNK_TARGET = 500  # legacy char-based chunk size (only when no tokenizer is available)
+CHUNK_HARD = 900    # hard split for pathological paragraphs (char fallback)
+CHUNK_TOKENS = 120  # token budget per chunk INCLUDING the anchor/title head
+CHUNK_OVERLAP = 20  # tokens repeated between consecutive chunks
+
+# Embedding model. Default stays the legacy MiniLM so existing vectors remain
+# valid; switch with BRAIN_EMBED_MODEL=intfloat/multilingual-e5-small, then
+# `reindex --full` (doctor flags a DB whose recorded model differs). Both are
+# 384-dim, so the vec0 schema is unchanged.
+LEGACY_EMBED_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+EMBED_MODEL = os.environ.get("BRAIN_EMBED_MODEL") or LEGACY_EMBED_MODEL
+CHUNK_SCHEME = "tok120"  # recorded marker; DBs without it hold legacy char chunks
+
+# Relevance floors: semantic cosine for semantic-only hits; share of non-stopword
+# query terms for FTS-only hits. e5 cosines bunch at ~0.7-0.9, hence the higher floor.
+SEM_FLOOR = float(os.environ.get("BRAIN_SEM_FLOOR") or (0.78 if "e5" in EMBED_MODEL.lower() else 0.50))
+FTS_TERM_FLOOR = 0.4
+# Bonuses are tiebreakers: together capped near one RRF rank step (~0.008).
+BONUS_CAP = 0.01
+PROJECT_BOOST = 0.02       # soft --project preference (a few rank steps)
+GLOBAL_BOOST = 0.006       # memories with no project ride along with a --project query
+FEEDBACK_HALF_LIFE_DAYS = 90.0
 
 # Lazy globals.
 _alias_cache: dict[str, str] | None = None
 _embed_model = None
-_embed_backend = "torch"
-EMBED_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
+_embed_backend_used = "torch"   # backend actually loaded (onnx may fall back)
 _vec_loaded = False
 _vec_error: str | None = None   # why sqlite-vec failed to load (surfaced by harvest)
 
@@ -221,21 +240,30 @@ def ensure_blocks_table(conn: sqlite3.Connection) -> None:
     """)
 
 
-def _feedback_scores(conn: sqlite3.Connection, memory_ids: list[int]) -> dict[int, float]:
-    """Net feedback per memory, damped. Empty dict if the table does not exist
-    yet (pre-v5 DB) so ranking degrades to exactly the v4 behaviour."""
+def _feedback_stats(conn: sqlite3.Connection,
+                    memory_ids: list[int]) -> dict[int, tuple[float, int]]:
+    """id -> (time-decayed net feedback, implicit-vote count). Each vote is
+    halved every FEEDBACK_HALF_LIFE_DAYS so old popularity fades. Empty dict if
+    the table does not exist yet (pre-v5 DB)."""
     if not memory_ids:
         return {}
+    out: dict[int, list] = {}
     try:
         ph = ",".join("?" * len(memory_ids))
-        return {
-            r[0]: float(r[1] or 0)
-            for r in conn.execute(
-                f"SELECT memory_id, SUM(signal) FROM memory_feedback "
-                f"WHERE memory_id IN ({ph}) GROUP BY memory_id", memory_ids)
-        }
+        for mid, sig, note, age in conn.execute(
+                f"SELECT memory_id, signal, note, julianday('now') - julianday(ts) "
+                f"FROM memory_feedback WHERE memory_id IN ({ph})", memory_ids):
+            w = 0.5 ** (max(age or 0.0, 0.0) / FEEDBACK_HALF_LIFE_DAYS)
+            e = out.setdefault(mid, [0.0, 0])
+            e[0] += sig * w
+            e[1] += 1 if note == "implicit" else 0
     except sqlite3.OperationalError:
         return {}
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
+def _feedback_scores(conn: sqlite3.Connection, memory_ids: list[int]) -> dict[int, float]:
+    return {k: v[0] for k, v in _feedback_stats(conn, memory_ids).items()}
 
 
 def _log_recall(conn: sqlite3.Connection, memory_ids: list[int]) -> None:
@@ -338,15 +366,15 @@ def get_embedder():
         _warn("sentence-transformers not installed; semantic search disabled "
               "(pip install 'brain-cli[semantic]')")
         return None
-    # Multilingual, 384-dim, ~470MB, handles PT/EN well.
-    model_name = EMBED_MODEL_NAME
-    global _embed_backend
+    # Multilingual, 384-dim. Model name comes from EMBED_MODEL (BRAIN_EMBED_MODEL).
+    model_name = EMBED_MODEL
+    global _embed_backend_used
     if os.environ.get("BRAIN_EMBED_BACKEND", "").lower() == "onnx":
         try:
             import onnxruntime  # noqa: F401 — presence check only
             import optimum  # noqa: F401
             _embed_model = SentenceTransformer(model_name, backend="onnx")
-            _embed_backend = "onnx"
+            _embed_backend_used = "onnx"
             return _embed_model
         except ImportError:
             _warn("BRAIN_EMBED_BACKEND=onnx but optimum/onnxruntime missing; "
@@ -357,11 +385,23 @@ def get_embedder():
     return _embed_model
 
 
+def _is_e5() -> bool:
+    return "e5" in EMBED_MODEL.lower()
+
+
+def _embed_backend() -> str:
+    """Backend in effect: the loaded one once the model is up, else the requested one."""
+    if _embed_model is not None:
+        return _embed_backend_used
+    return "onnx" if os.environ.get("BRAIN_EMBED_BACKEND", "").lower() == "onnx" else "torch"
+
+
 def embed(text: str) -> bytes | None:
+    """Embed a QUERY (e5 models need the `query: ` prefix; passages get `passage: `)."""
     model = get_embedder()
     if model is None:
         return None
-    vec = model.encode(text, normalize_embeddings=True)
+    vec = model.encode(("query: " + text) if _is_e5() else text, normalize_embeddings=True)
     return vec.astype("float32").tobytes()
 
 
@@ -410,6 +450,79 @@ def _query_cache_put(conn: sqlite3.Connection, qhash: str, blob: bytes) -> None:
         _warn(f"query_cache write skipped ({e})")
 
 
+def ensure_embed_meta(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS embed_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+
+def get_embed_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    try:
+        r = conn.execute("SELECT value FROM embed_meta WHERE key = ?", (key,)).fetchone()
+        return r[0] if r else None
+    except sqlite3.OperationalError:
+        return None
+
+
+def set_embed_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    """Does not commit (caller owns the transaction)."""
+    ensure_embed_meta(conn)
+    conn.execute("INSERT OR REPLACE INTO embed_meta(key, value) VALUES (?, ?)", (key, value))
+
+
+def stored_embed_model(conn: sqlite3.Connection) -> str:
+    """Model that produced the vectors in this DB. No marker = pre-marker DB =
+    legacy MiniLM (the only model that wrote vectors before the marker existed)."""
+    return get_embed_meta(conn, "embed_model") or LEGACY_EMBED_MODEL
+
+
+def _sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+|\n", text)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _token_chunks(tokenizer, head: str, content: str) -> list[str]:
+    """Pack content into chunks of <= CHUNK_TOKENS tokens including `head`
+    (anchor+title), with ~CHUNK_OVERLAP tokens of overlap. Splits on paragraphs,
+    then sentences, then raw token windows for pathological runs."""
+    def ntok(t: str) -> int:
+        return len(tokenizer.encode(t, add_special_tokens=False))
+
+    budget = max(CHUNK_TOKENS - ntok(head) - 2, 32)
+    pieces: list[str] = []
+    for para in re.split(r"\n\s*\n", content or ""):
+        para = para.strip()
+        if not para:
+            continue
+        if ntok(para) <= budget:
+            pieces.append(para)
+            continue
+        for sent in _sentences(para):
+            if ntok(sent) <= budget:
+                pieces.append(sent)
+                continue
+            ids = tokenizer.encode(sent, add_special_tokens=False)
+            step = max(budget - CHUNK_OVERLAP, 1)
+            for i in range(0, len(ids), step):
+                pieces.append(tokenizer.decode(ids[i:i + budget]).strip())
+                if i + budget >= len(ids):
+                    break
+    chunks: list[str] = []
+    cur, cur_n = "", 0
+    for p in pieces:
+        n = ntok(p)
+        if cur and cur_n + n + 1 > budget:
+            chunks.append(cur)
+            ids = tokenizer.encode(cur, add_special_tokens=False)
+            tail = tokenizer.decode(ids[-CHUNK_OVERLAP:]).strip() if len(ids) > CHUNK_OVERLAP else ""
+            cur = f"{tail} {p}" if tail and ntok(f"{tail} {p}") <= budget else p
+            cur_n = ntok(cur)
+        else:
+            cur = f"{cur}\n{p}" if cur else p
+            cur_n += n + 1
+    if cur:
+        chunks.append(cur)
+    return chunks or [""]
+
+
 def _split_chunks(content: str) -> list[str]:
     """Split content into ~CHUNK_TARGET-char pieces on paragraph boundaries."""
     paras: list[str] = []
@@ -433,7 +546,8 @@ def _split_chunks(content: str) -> list[str]:
     return chunks or [""]
 
 
-def chunk_texts(title: str, content: str, anchor: str | None = None) -> list[str]:
+def chunk_texts(title: str, content: str, anchor: str | None = None,
+                tokenizer=None) -> list[str]:
     """Embeddable texts: title (and anchor) prepended to every chunk so each
     stays topical.
 
@@ -444,19 +558,17 @@ def chunk_texts(title: str, content: str, anchor: str | None = None) -> list[str
     recall@5 was 0.62 against 0.98 for keyword queries).
     """
     head = f"{anchor}\n{title}" if anchor else title
-    return [f"{head}\n{c}" if c else head for c in _split_chunks(content)][:CHUNK_CAP]
+    pieces = _token_chunks(tokenizer, head, content) if tokenizer is not None else _split_chunks(content)
+    prefix = "passage: " if _is_e5() else ""
+    return [prefix + (f"{head}\n{c}" if c else head) for c in pieces][:CHUNK_CAP]
 
 
-def _record_embed_signature(conn: sqlite3.Connection) -> None:
-    """Remember which model+backend wrote the vectors (first writer wins), so
-    doctor can flag a later switch that would mix vector spaces. No commit."""
+def _has_other_chunks(conn: sqlite3.Connection, memory_id: int) -> bool:
     try:
-        conn.execute(
-            "INSERT OR IGNORE INTO stats(key, value, updated_at) "
-            "VALUES ('embed_signature', ?, datetime('now'))",
-            (f"{EMBED_MODEL_NAME}|{_embed_backend}",))
+        return conn.execute("SELECT 1 FROM memory_chunks WHERE memory_id != ? LIMIT 1",
+                            (memory_id,)).fetchone() is not None
     except sqlite3.OperationalError:
-        pass
+        return True
 
 
 def _encode_chunks(title: str, content: str, anchor: str | None = None):
@@ -464,7 +576,7 @@ def _encode_chunks(title: str, content: str, anchor: str | None = None):
     model = get_embedder()
     if model is None:
         return None
-    texts = chunk_texts(title, content, anchor)
+    texts = chunk_texts(title, content, anchor, getattr(model, "tokenizer", None))
     return model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
 
 
@@ -490,11 +602,15 @@ def embed_memory(conn: sqlite3.Connection, memory_id: int, title: str, content: 
         vecs = _encode_chunks(title, content, anchor)
         if vecs is None:
             return False
-    _record_embed_signature(conn)
     try:
         base = memory_id * CHUNK_CAP
         for i in range(CHUNK_CAP):
             conn.execute("DELETE FROM memory_chunks WHERE rowid = ?", (base + i,))
+        if get_embed_meta(conn, "embed_model") is None and not _has_other_chunks(conn, memory_id):
+            # first vectors in an empty index: record what produced them
+            set_embed_meta(conn, "embed_model", EMBED_MODEL)
+            set_embed_meta(conn, "chunk_scheme", CHUNK_SCHEME)
+            set_embed_meta(conn, "embed_backend", _embed_backend())
         for i, v in enumerate(vecs):
             conn.execute(
                 "INSERT INTO memory_chunks(rowid, memory_id, embedding) VALUES (?, ?, ?)",
@@ -686,7 +802,7 @@ def _save_txn(conn, cursor, args, raw_type, ctype, title, content, h,
     return 0
 
 
-def _build_filters(conn: sqlite3.Connection, args) -> tuple[str, list]:
+def _build_filters(conn: sqlite3.Connection, args, soft_project: bool = False) -> tuple[str, list]:
     """Shared --type/--project/--since-days + validity filter SQL (alias `m`).
 
     Validity: invalidated facts (invalid_at set) are excluded by default —
@@ -697,7 +813,9 @@ def _build_filters(conn: sqlite3.Connection, args) -> tuple[str, list]:
     if getattr(args, "type", None):
         sql += f" AND m.canonical_type IN ({','.join('?' * len(args.type))})"
         params.extend(canonical_type(conn, t) for t in args.type)
-    if getattr(args, "project", None):
+    # soft_project (search/context): --project is a ranking boost plus global
+    # facts, not a wall; --strict restores the hard filter.
+    if getattr(args, "project", None) and not (soft_project and not getattr(args, "strict", False)):
         sql += " AND m.project = ?"
         params.append(args.project)
     if getattr(args, "since_days", None):
@@ -730,9 +848,33 @@ def _row_get(row, key: str, default=None):
     return default if v is None else v
 
 
+_STOPWORDS = frozenset("""
+a an and are as at be by do does for from how i in is it its of on or that the this to was were what when where which who why with
+o os as um uma uns umas de do da dos das em no na nos nas por para com sem que se e ou mas como qual quais quando onde porque foi ser sao era eh ao aos
+""".split())
+
+
+def _query_terms(query: str) -> list[str]:
+    """Search words minus stopwords (kept as-is when ALL words are stopwords)."""
+    words = [w.replace('"', "") for w in query.split()]
+    words = [w for w in words if len(w) > 1]
+    kept = [w for w in words if w.lower().strip(".,;:!?()[]") not in _STOPWORDS]
+    return kept or words
+
+
+def _term_share(terms: list[str], text: str) -> float:
+    """Fraction of query terms present in text (prefix match on a crude stem)."""
+    if not terms:
+        return 1.0
+    low = text.lower()
+    hit = sum(1 for t in terms if t.lower()[: max(4, len(t) - 2)] in low)
+    return hit / len(terms)
+
+
 def _hybrid_search(conn, cursor, query: str, limit: int, filter_sql: str,
                    filter_params: list, *, no_semantic: bool = False,
-                   want_explain: bool = False):
+                   want_explain: bool = False, project_boost: str | None = None,
+                   floor: bool = True):
     """Retrieval core shared by search / context / reconcile.
 
     Ranked FTS5 + chunked semantic KNN fused with normalized RRF, plus small
@@ -745,8 +887,8 @@ def _hybrid_search(conn, cursor, query: str, limit: int, filter_sql: str,
     # 1. FTS5 keyword — best-first (bm25 ASC), title/tags weighted above body.
     #    Filters applied BEFORE the limit so filtered searches don't starve.
     fts_ids: list[int] = []
-    words = [w.replace('"', "") for w in query.split()]
-    fts_terms = " OR ".join(f'"{w}"' for w in words if len(w) > 1)
+    terms = _query_terms(query)
+    fts_terms = " OR ".join(f'"{w}"' for w in terms)
     if fts_terms:
         t_fts = time.perf_counter()
         try:
@@ -765,10 +907,14 @@ def _hybrid_search(conn, cursor, query: str, limit: int, filter_sql: str,
     # 2. Semantic — chunked KNN (cosine), best chunk per memory. Oversampled
     #    because several chunks can belong to one memory and filters apply after.
     sem_pairs: list[tuple[int, float]] = []
+    if _vec_loaded and not no_semantic and stored_embed_model(conn) != EMBED_MODEL:
+        _warn(f"DB vectors come from {stored_embed_model(conn)} but BRAIN_EMBED_MODEL is "
+              f"{EMBED_MODEL}; semantic side skipped (run `brain reindex --full`)")
+        no_semantic = True
     if _vec_loaded and not no_semantic:
         # Query-embedding cache first: a hit means the model is never even
         # lazy-loaded — repeat queries go straight to KNN.
-        qhash = hashlib.sha256(query.encode()).hexdigest()
+        qhash = hashlib.sha256(f"{EMBED_MODEL}|{_embed_backend()}|{query}".encode()).hexdigest()
         t_cache = time.perf_counter()
         qvec = _query_cache_get(conn, qhash)
         _timing("query cache " + ("hit" if qvec is not None else "miss"), t_cache)
@@ -783,12 +929,30 @@ def _hybrid_search(conn, cursor, query: str, limit: int, filter_sql: str,
         if qvec is not None:
             k = pool * (4 if filter_sql else 2)
             best: dict[int, float] = {}
+            # Filtered search over a SMALL subset (a minority project/type) used to
+            # starve: the global top-k held almost none of its chunks. Scope the
+            # KNN to the filter-passing ids instead (metadata IN, batched).
+            scope: list[int] | None = None
+            if filter_sql:
+                ids = [r[0] for r in cursor.execute(
+                    f"SELECT m.id FROM memories m WHERE m.deleted_at IS NULL{filter_sql}",
+                    filter_params)]
+                if len(ids) <= 5000:
+                    scope = ids
             try:
-                for r in cursor.execute("""
-                    SELECT memory_id AS id, distance
-                    FROM memory_chunks
-                    WHERE embedding MATCH ? AND k = ?
-                """, (qvec, k)):
+                if scope is not None:
+                    batches = [(qvec, k, *scope[i:i + 900]) for i in range(0, len(scope), 900)]
+                    sql_scoped = lambda n: (  # noqa: E731
+                        "SELECT memory_id AS id, distance FROM memory_chunks "
+                        f"WHERE embedding MATCH ? AND k = ? AND memory_id IN ({','.join('?' * n)})")
+                    rows_iter = (r for b in batches for r in cursor.execute(sql_scoped(len(b) - 2), b))
+                else:
+                    rows_iter = cursor.execute("""
+                        SELECT memory_id AS id, distance
+                        FROM memory_chunks
+                        WHERE embedding MATCH ? AND k = ?
+                    """, (qvec, k))
+                for r in rows_iter:
                     sim = 1.0 - r["distance"]  # cosine distance → similarity
                     if sim > best.get(r["id"], -1.0):
                         best[r["id"]] = sim
@@ -814,11 +978,28 @@ def _hybrid_search(conn, cursor, query: str, limit: int, filter_sql: str,
     placeholders = ",".join("?" * len(candidate_ids))
     rows = cursor.execute(f"""
         SELECT m.id, m.uid, m.canonical_type AS type, m.title, m.content, m.project,
-               m.created_at, m.access_count, {_abstract_col(conn)}, {_anchor_col(conn)}
+               m.created_at, m.updated_at, m.access_count, {_abstract_col(conn)}, {_anchor_col(conn)}
         FROM memories m
         WHERE m.id IN ({placeholders}) AND m.deleted_at IS NULL{filter_sql}
     """, (*candidate_ids, *filter_params)).fetchall()
     by_id = {r["id"]: r for r in rows}
+
+    # Relevance floor: a hit must be backed by a real signal. Semantic: cosine
+    # >= SEM_FLOOR. Keyword: >= FTS_TERM_FLOOR of the non-stopword query terms
+    # actually present. Nonsense queries then return nothing instead of the
+    # least-bad neighbours.
+    sims0 = dict(sem_pairs)
+    if floor:
+        fts_set = set(fts_ids)
+        for mid in list(by_id):
+            r = by_id[mid]
+            sem_ok = sims0.get(mid, -1.0) >= SEM_FLOOR
+            kw_ok = mid in fts_set and _term_share(
+                terms, f"{r['title']} {r['content']} {_row_get(r, 'anchor', '')}") >= FTS_TERM_FLOOR
+            if not (sem_ok or kw_ok):
+                del by_id[mid]
+        if not by_id:
+            return [], ({} if want_explain else None)
 
     # Ranks among surviving (filter-passing) candidates only.
     fts_rank = {mid: i for i, mid in enumerate(m for m in fts_ids if m in by_id)}
@@ -831,24 +1012,34 @@ def _hybrid_search(conn, cursor, query: str, limit: int, filter_sql: str,
     explain: dict[int, dict] | None = {} if want_explain else None
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     full = 2.0 / (RRF_K + 1)
-    fb = _feedback_scores(conn, list(by_id.keys()))
+    fb = _feedback_stats(conn, list(by_id.keys()))
     scored = []
     for mid, r in by_id.items():
         rrf_fts = 1.0 / (RRF_K + fts_rank[mid] + 1) / full if mid in fts_rank else 0.0
         rrf_sem = 1.0 / (RRF_K + sem_rank[mid] + 1) / full if mid in sem_rank else 0.0
         try:
-            age_days = (now - datetime.fromisoformat(str(r["created_at"] or "").split(".")[0])).days
+            # a memory edited via `update --append` is fresh again
+            stamp = max(str(r["created_at"] or ""), str(_row_get(r, "updated_at", "")))
+            age_days = (now - datetime.fromisoformat(stamp.split(".")[0])).days
         except (TypeError, ValueError):
             age_days = 9999
-        recency = 0.05 * math.exp(-max(age_days, 0) / 365.0)
-        access = min(0.03, 0.01 * math.log1p(r["access_count"] or 0))
-        # Feedback: signed, log-damped, capped at ±0.08 — big enough to reorder
-        # near-ties, never big enough to float an irrelevant memory above a
-        # genuine lexical/semantic hit. A downvoted memory is demoted, not
-        # hidden; invalidate is the tool for "this is wrong".
-        net = fb.get(mid, 0.0)
-        useful = math.copysign(min(0.08, 0.04 * math.log1p(abs(net))), net) if net else 0.0
-        score = rrf_fts + rrf_sem + recency + access + useful
+        # Bonuses are tiebreakers worth ~one RRF rank step in total (an RRF
+        # rank step at the top is ~0.008), so relevance rank always dominates.
+        recency = 0.004 * math.exp(-max(age_days, 0) / 365.0)
+        net, implicit_n = fb.get(mid, (0.0, 0))
+        # an implicit vote IS an open (`get` bumps access_count too): count once
+        opens = max((r["access_count"] or 0) - implicit_n, 0)
+        access = min(0.002, 0.001 * math.log1p(opens))
+        # Feedback: signed, log-damped, time-decayed. A downvoted memory is
+        # demoted, not hidden; invalidate is the tool for "this is wrong".
+        useful = math.copysign(min(0.004, 0.002 * math.log1p(abs(net))), net) if net else 0.0
+        bonus = min(recency + access + max(useful, 0.0), BONUS_CAP) + min(useful, 0.0)
+        # --project is a soft preference; unscoped (global) facts ride along.
+        pboost = 0.0
+        if project_boost:
+            pboost = PROJECT_BOOST if r["project"] == project_boost else (
+                GLOBAL_BOOST if not r["project"] else 0.0)
+        score = rrf_fts + rrf_sem + bonus + pboost
         if explain is not None:
             explain[mid] = {
                 "fts_rank": fts_rank.get(mid),
@@ -857,7 +1048,7 @@ def _hybrid_search(conn, cursor, query: str, limit: int, filter_sql: str,
                 "rrf_fts": round(rrf_fts, 4), "rrf_sem": round(rrf_sem, 4),
                 "rrf": round(rrf_fts + rrf_sem, 4),
                 "recency_bonus": round(recency, 4), "access_bonus": round(access, 4),
-                "feedback_net": net, "feedback_bonus": round(useful, 4),
+                "feedback_net": round(net, 3), "feedback_bonus": round(useful, 4),
                 "final": round(score, 4),
             }
         scored.append((score, r))
@@ -923,7 +1114,6 @@ def _rerank(query: str, scored: list, model: str, keep: int) -> list:
     silently drops results is worse than no re-ranker.
     """
     import subprocess
-    import tempfile
 
     window = scored[:keep]
     if len(window) < 2:
@@ -996,7 +1186,7 @@ def _print_results(top: list, conn: sqlite3.Connection, query: str, as_json: boo
             if explain is not None and r["id"] in explain:
                 d["explain"] = explain[r["id"]]
             out.append(d)
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
     elif compact:
         # ~10x fewer tokens per hit: uid + title only. Agents filter here,
         # then `brain get` the few that matter (claude-mem's 3-step lesson).
@@ -1033,7 +1223,8 @@ def cmd_search(args) -> int:
 
     query = (args.query or "").strip()
     limit = args.limit
-    filter_sql, filter_params = _build_filters(conn, args)
+    filter_sql, filter_params = _build_filters(conn, args, soft_project=True)
+    boost = None if getattr(args, "strict", False) else getattr(args, "project", None)
 
     # Empty query → plain filtered listing (newest first). Makes the
     # documented `brain search "" --type=task` pattern actually work.
@@ -1058,6 +1249,7 @@ def cmd_search(args) -> int:
     top, explain = _hybrid_search(
         conn, cursor, query, want, filter_sql, filter_params,
         no_semantic=args.no_semantic, want_explain=getattr(args, "explain", False),
+        project_boost=boost,
     )
     if rerank:
         top = _rerank(query, top, getattr(args, "rerank_model", "haiku"), RERANK_WINDOW)
@@ -1071,6 +1263,9 @@ def cmd_search(args) -> int:
     # its own ranking (rich-get-richer loop on frequently-surfaced junk).
     _print_results(top, conn, query, args.json, explain=explain,
                    compact=getattr(args, "compact", False))
+    # Logged so the 24h re-extraction guard and implicit feedback also cover
+    # search -> get flows, not only context.
+    _log_recall(conn, [r["id"] for _, r in top])
     return 0
 
 
@@ -1089,16 +1284,20 @@ def cmd_context(args) -> int:
     if not query:
         return _err("query required (e.g. the project name or current task)")
 
-    filter_sql, filter_params = _build_filters(conn, args)
+    filter_sql, filter_params = _build_filters(conn, args, soft_project=True)
+    boost = None if getattr(args, "strict", False) else getattr(args, "project", None)
     rerank = getattr(args, "rerank", False)
     want = max(args.limit, RERANK_WINDOW) if rerank else args.limit
     top, _ = _hybrid_search(conn, cursor, query, want, filter_sql,
-                            filter_params, no_semantic=args.no_semantic)
+                            filter_params, no_semantic=args.no_semantic,
+                            project_boost=boost)
     if rerank:
         top = _rerank(query, top, getattr(args, "rerank_model", "haiku"), RERANK_WINDOW)
     top = top[:args.limit]
     if not top:
-        print(f"(no brain memories matched: {query})")
+        # Nothing cleared the relevance floor: inject nothing rather than noise.
+        if args.json:
+            print("[]")
         return 0
 
     budget_chars = max(args.budget, 100) * 4
@@ -1129,7 +1328,7 @@ def cmd_context(args) -> int:
         abstract = r["abstract"] or _auto_abstract(r["content"])
         line = f"- [{r['type']}] {r['title']} — {abstract} ({r['uid']}, {str(r['created_at'] or '')[:10]})"
         if entries and used + len(line) + 1 > budget_chars:
-            break
+            continue  # a shorter, lower-ranked entry may still fit
         entries.append((line, r, abstract, score))
         used += len(line) + 1
 
@@ -1149,7 +1348,7 @@ def cmd_context(args) -> int:
             "anchor": _row_get(r, "anchor"),
             "created_at": r["created_at"], "score": round(score, 3),
         } for _, r, abstract, score in entries]
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
     else:
         if pin_lines:
             print("## Pinned (brain)")
@@ -1157,28 +1356,10 @@ def cmd_context(args) -> int:
                 print(line)
             print()
         print(header)
-        # Group by anchor when the DB has them: entity-anchored lessons read as
-        # knowledge about a thing, where a flat list reads as trivia. Falls back
-        # to the flat list when nothing is anchored (pre-v5 or unanchored data).
-        anchored = [(line, r) for line, r, _, _ in entries
-                    if _schema_flags(conn).get("anchor") and _row_get(r, "anchor")]
-        if anchored and len(anchored) >= 2:
-            groups: dict[str, list[str]] = {}
-            for line, r in anchored:
-                groups.setdefault(_row_get(r, "anchor"), []).append(line)
-            done = {id(line) for line, _ in anchored}
-            for anchor in sorted(groups):
-                print(f"### {anchor}")
-                for line in groups[anchor]:
-                    print(line)
-            rest = [line for line, *_ in entries if id(line) not in done]
-            if rest:
-                print("### other")
-                for line in rest:
-                    print(line)
-        else:
-            for line, *_ in entries:
-                print(line)
+        # Rank order is preserved (grouping by anchor used to sort groups
+        # alphabetically and bury the best hit).
+        for line, *_ in entries:
+            print(line)
         print(footer)
 
     _log_recall(conn, [r["id"] for _, r, _, _ in entries])
@@ -1633,6 +1814,7 @@ def _reconcile_decide(conn, cursor, title: str, content: str, args) -> dict:
     top, explain = _hybrid_search(
         conn, cursor, f"{title} {content[:300]}".strip(), 5, filter_sql,
         filter_params, no_semantic=getattr(args, "no_semantic", False), want_explain=True,
+        floor=False,
     )
     recalled = _recently_recalled(conn)
     neighbors = []
@@ -1809,7 +1991,6 @@ def _judge_durability(cands: list[dict], model: str) -> set[int]:
     """Indices judged JUNK. Fails SAFE: a failed/unparseable batch returns no
     junk for that batch, so a model hiccup can never silently delete facts."""
     import subprocess
-    import tempfile
 
     junk: set[int] = set()
     for start in range(0, len(cands), JUDGE_BATCH):
@@ -2174,7 +2355,6 @@ def cmd_anchor(args) -> int:
     print(f"backfilling anchors for {len(rows)} memories ({args.model})…", file=sys.stderr)
 
     import subprocess
-    import tempfile
 
     set_count, null_count, failed = 0, 0, 0
     for start in range(0, len(rows), JUDGE_BATCH):
@@ -3183,6 +3363,12 @@ def cmd_reindex(args) -> int:
         done = {r[0] for r in conn.execute("SELECT DISTINCT memory_id FROM memory_chunks")}
         rows = [r for r in rows if r["id"] not in done]
 
+    if args.full:
+        # --full rebuilds every vector with the current model/chunker: stale
+        # rows go first so nothing from the old vector space survives.
+        for rid in [r[0] for r in conn.execute("SELECT rowid FROM memory_chunks")]:
+            conn.execute("DELETE FROM memory_chunks WHERE rowid = ?", (rid,))
+        conn.commit()
     print(f"→ embedding {len(rows)} memories (chunked)…")
     for i, r in enumerate(rows, 1):
         embed_memory(conn, r["id"], r["title"] or "", r["content"] or "",
@@ -3190,11 +3376,10 @@ def cmd_reindex(args) -> int:
         conn.commit()  # embed_memory no longer commits; keep reindex incremental
         if i % 50 == 0 or i == len(rows):
             print(f"  {i}/{len(rows)}")
-    if args.full and rows and get_embedder() is not None:
-        conn.execute(
-            "INSERT OR REPLACE INTO stats(key, value, updated_at) "
-            "VALUES ('embed_signature', ?, datetime('now'))",
-            (f"{EMBED_MODEL_NAME}|{_embed_backend}",))
+    if args.full and (not rows or get_embedder() is not None):
+        set_embed_meta(conn, "embed_model", EMBED_MODEL)
+        set_embed_meta(conn, "chunk_scheme", CHUNK_SCHEME)
+        set_embed_meta(conn, "embed_backend", _embed_backend())
         conn.commit()
     print("✓ reindex complete")
     return 0
@@ -3240,31 +3425,29 @@ def cmd_doctor(args) -> int:
     else:
         print("- vectors: check skipped (sqlite-vec or memory_chunks unavailable)")
 
-    # (a2) semantic search availability + embedding model/backend consistency.
+    # (a2) semantic availability, then vectors from a different model/chunker
+    #      than the one configured now: cosine against them is meaningless
+    #      (search skips semantic meanwhile).
     if get_embedder() is None:
         print("i semantic: DISABLED (sentence-transformers missing) — keyword-only search; "
               "install with: pip install 'brain-cli[semantic]'")
     elif not _vec_loaded:
         print("i semantic: DISABLED (sqlite-vec failed to load) — keyword-only search")
-    else:
-        cur_sig = f"{EMBED_MODEL_NAME}|{_embed_backend}"
-        try:
-            row = cursor.execute(
-                "SELECT value FROM stats WHERE key = 'embed_signature'").fetchone()
-        except sqlite3.OperationalError:
-            row = None
-        rec = row["value"] if row else None
-        if rec is None:
-            print(f"i embeddings: {cur_sig} (not recorded yet; recorded on next embed)")
-        elif rec.split("|")[0] != EMBED_MODEL_NAME:
+    elif has_chunks:
+        stored = stored_embed_model(conn)
+        stored_backend = get_embed_meta(conn, "embed_backend")
+        if stored != EMBED_MODEL:
             problems += 1
-            print(f"✗ embeddings: vectors built with {rec}, now {cur_sig} — "
-                  "run `brain reindex --full` (mixed vector spaces)")
-        elif rec != cur_sig:
-            print(f"i embeddings: built with {rec}, now {cur_sig} (same model; "
-                  "parity-gated, reindex --full if results look off)")
+            print(f"✗ vectors were built with {stored} but BRAIN_EMBED_MODEL={EMBED_MODEL} "
+                  f"(semantic search disabled; run `brain reindex --full`)")
+        elif get_embed_meta(conn, "chunk_scheme") != CHUNK_SCHEME:
+            print("- chunks use the legacy char-based scheme; `brain reindex --full` "
+                  "re-chunks by tokens (23% of text was past the embed window)")
         else:
-            print(f"✓ embeddings: {cur_sig}")
+            print(f"✓ embed model: {stored}, chunk scheme {CHUNK_SCHEME}")
+        if stored_backend and stored_backend != _embed_backend():
+            print(f"i embed backend: built with {stored_backend}, now {_embed_backend()} "
+                  "(same model; parity-gated, reindex --full if results look off)")
 
     # (b) orphan chunk/vector rows — memory deleted or missing. Harmless to
     #     results (search re-filters) but orphan chunks waste KNN slots.
@@ -3495,6 +3678,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=10)
     s.add_argument("--type", action="append", help="filter by canonical type (repeatable)")
     s.add_argument("--project")
+    s.add_argument("--strict", action="store_true",
+                   help="make --project a hard filter (default: ranking boost + global facts)")
     s.add_argument("--since-days", type=int, help="only memories from last N days")
     s.add_argument("--no-semantic", action="store_true")
     s.add_argument("--explain", action="store_true", help="show per-result score decomposition")
@@ -3514,6 +3699,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=20, help="retrieval pool before budgeting")
     s.add_argument("--type", action="append")
     s.add_argument("--project")
+    s.add_argument("--strict", action="store_true",
+                   help="make --project a hard filter (default: ranking boost + global facts)")
     s.add_argument("--since-days", type=int)
     s.add_argument("--no-semantic", action="store_true")
     s.add_argument("--no-blocks", action="store_true", help="omit pinned core blocks")

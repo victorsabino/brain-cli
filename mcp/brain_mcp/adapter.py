@@ -19,7 +19,6 @@ import contextlib
 import io
 import os
 import threading
-from pathlib import Path
 from typing import Any, Callable
 
 from brain_mcp.errors import BrainUnavailable
