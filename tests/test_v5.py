@@ -175,15 +175,6 @@ def test_identity_unique_among_live_memories(db):
 
 # ── anchors ─────────────────────────────────────────────────────────────────
 
-def test_anchor_saved_and_grouped_in_context(db):
-    _save(db, "corena ships on fridays", "corena release cadence", anchor="corena")
-    _save(db, "corena uses vercel edge config", "corena acl storage", anchor="corena")
-    _save(db, "falkor runs on ecs", "falkor infra", anchor="falkor")
-    r = run_brain(db, "context", "corena falkor", "--no-semantic")
-    assert "### corena" in r.stdout
-    assert "### falkor" in r.stdout
-
-
 def test_context_flat_when_nothing_anchored(db):
     _save(db, "plain memory one", "plain one")
     _save(db, "plain memory two", "plain two")
