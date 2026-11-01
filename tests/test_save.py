@@ -89,3 +89,14 @@ def test_save_empty_title_rejected(db):
     r = run_brain(db, "save", "--type=note", "--title=   ", "--no-embed")
     assert r.returncode == 1
     assert "title" in r.stderr.lower()
+
+
+def test_save_redacts_real_keys_but_keeps_ordinary_words(db):
+    words = "task_identity_reconciliation_flow ask_for_permission risk-assessment-for-vendor-onboarding-checklist"
+    key = "sk-proj-AbC123def456ghi789jkl012mno345pqr678"
+    r = run_brain(db, "save", "--type=note", "--title=redaction scope",
+                  "--content=" + words + " " + key, "--no-embed")
+    assert r.returncode == 0, r.stderr
+    (content,) = _query(db, "SELECT content FROM memories")[0]
+    assert words in content
+    assert key not in content and "[REDACTED:openai_key]" in content

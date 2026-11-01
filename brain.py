@@ -2635,15 +2635,19 @@ def cmd_artifact(args) -> int:
 # "A", including opaque resource IDs sitting in URLs. An unanchored high-
 # entropy pattern will eat real content. Anything that is not
 # self-identifying by prefix now REQUIRES a context cue (`Bearer `).
+# Prefix must start a token (lookbehind in each pattern: "task_..." / "risk-..."
+# are ordinary words ending in "sk"), and generic-prefix bodies must contain a
+# digit or an uppercase letter (sk-/sk_/secret_ only) - real keys are never all-lowercase words.
+_KEYISH = r"(?=[A-Za-z0-9+/=_\-]*[0-9A-Z])"
 SECRET_PATTERNS: list[tuple[str, str, str]] = [
-    ("aws_access_key_id", r"AKIA[0-9A-Z]{16}", "AWS_ACCESS_KEY_ID"),
-    ("github_pat", r"gh[pousr]_[A-Za-z0-9_\-]{20,}", "GITHUB_TOKEN"),
-    ("github_pat_fine", r"github_pat_[A-Za-z0-9_]{22,}", "GITHUB_TOKEN"),
-    ("linear_key", r"lin_api_[A-Za-z0-9]{20,}", "LINEAR_API_KEY"),
-    ("openai_key", r"sk-[A-Za-z0-9_\-]{32,}", "OPENAI_API_KEY"),
-    ("slack_token", r"xox[baprs]-[A-Za-z0-9-]{10,}", "SLACK_TOKEN"),
-    ("scout_key", r"sk_[A-Za-z0-9+/=_\-]{20,}", "SCOUT_API_KEY"),
-    ("scout_secret", r"secret_[A-Za-z0-9+/=_\-]{20,}", "SCOUT_ORG_SECRET"),
+    ("aws_access_key_id", r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}", "AWS_ACCESS_KEY_ID"),
+    ("github_pat", r"(?<![A-Za-z0-9_-])gh[pousr]_" + r"[A-Za-z0-9_\-]{20,}", "GITHUB_TOKEN"),
+    ("github_pat_fine", r"(?<![A-Za-z0-9_-])github_pat_" + r"[A-Za-z0-9_]{22,}", "GITHUB_TOKEN"),
+    ("linear_key", r"(?<![A-Za-z0-9_-])lin_api_[A-Za-z0-9]{20,}", "LINEAR_API_KEY"),
+    ("openai_key", r"(?<![A-Za-z0-9_-])sk-" + _KEYISH + r"[A-Za-z0-9_\-]{32,}", "OPENAI_API_KEY"),
+    ("slack_token", r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}", "SLACK_TOKEN"),
+    ("scout_key", r"(?<![A-Za-z0-9_-])sk_" + _KEYISH + r"[A-Za-z0-9+/=_\-]{20,}", "SCOUT_API_KEY"),
+    ("scout_secret", r"(?<![A-Za-z0-9_-])secret_" + _KEYISH + r"[A-Za-z0-9+/=_\-]{20,}", "SCOUT_ORG_SECRET"),
     # context-anchored: only a token presented AS a bearer credential
     ("bearer_token", r"(?<=Bearer )[A-Za-z0-9+/=_\-]{30,}", "BEARER_TOKEN"),
 ]
