@@ -97,7 +97,7 @@ def _chmod_private(path: Path) -> None:
 def connect(load_vec: bool = False) -> sqlite3.Connection:
     """Always opens with sane defaults. PRAGMAs that LLMs forget go here once."""
     if not DB.exists():
-        sys.exit(f"✗ {DB} not found. Run `brain migrate` after creating it.")
+        sys.exit(f"✗ {DB} not found. Run `brain migrate` to create it.")
     conn = sqlite3.connect(DB)
     _chmod_private(DB)
     conn.execute("PRAGMA trusted_schema = ON")

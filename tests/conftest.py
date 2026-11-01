@@ -97,8 +97,9 @@ def db(base_db, tmp_path) -> Path:
 def fixture_db(tmp_path_factory) -> tuple[Path, Path]:
     """(db, golden) built by make_fixture.py — synthetic corpus for search tests.
 
-    Session-scoped and treated as read-only: search never mutates rows
-    (access_count bumps only on `get`), so sharing it is safe.
+    Session-scoped and shared: tests must not depend on mutable state. Search
+    never changes memory rows (access_count bumps only on `get`) but it does
+    append to recall_log, so treat that table as scratch.
     """
     d = tmp_path_factory.mktemp("fixture")
     db_path = d / "fixture.db"
