@@ -1321,12 +1321,6 @@ def cmd_context(args) -> int:
     if rerank:
         top = _rerank(query, top, getattr(args, "rerank_model", "haiku"), RERANK_WINDOW)
     top = top[:args.limit]
-    if not top:
-        # Nothing cleared the relevance floor: inject nothing rather than noise.
-        if args.json:
-            print("[]")
-        return 0
-
     budget_chars = max(args.budget, 100) * 4
     header = f"## Relevant memories (brain) — {query}"
     footer = ("(full detail: `brain get <uid>`) "
@@ -1382,12 +1376,15 @@ def cmd_context(args) -> int:
             for line in pin_lines:
                 print(line)
             print()
-        print(header)
-        # Rank order is preserved (grouping by anchor used to sort groups
-        # alphabetically and bury the best hit).
-        for line, *_ in entries:
-            print(line)
-        print(footer)
+        if entries:
+            # No match clearing the relevance floor: inject no matched-memory
+            # header/footer (noise), but pins above still ride along.
+            print(header)
+            # Rank order is preserved (grouping by anchor used to sort groups
+            # alphabetically and bury the best hit).
+            for line, *_ in entries:
+                print(line)
+            print(footer)
 
     _log_recall(conn, [r["id"] for _, r, _, _ in entries])
     return 0
