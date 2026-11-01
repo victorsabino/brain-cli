@@ -26,7 +26,8 @@ command -v uv || python3 --version   # uv preferred; else needs python >= 3.11
 ls -la ~/brain.db 2>/dev/null  # existing DB?
 ```
 If `~/brain.db` exists, say so — setup will MIGRATE it (additively), and you
-must back it up first: `cp ~/brain.db ~/brain.db.bak-$(date +%Y%m%d)`.
+must back it up first: `uv run brain.py backup` (sqlite online backup — a plain `cp`
+of a WAL-mode DB can miss committed data).
 
 **3. Interview the user.** Ask these, offer the defaults:
 
@@ -40,7 +41,8 @@ must back it up first: `cp ~/brain.db ~/brain.db.bak-$(date +%Y%m%d)`.
 **4. Install + migrate.**
 ```bash
 git clone https://github.com/victorsabino/brain-cli && cd brain-cli   # skip if already in it
-uv run brain.py migrate          # creates/upgrades the schema, idempotent
+uv run brain.py migrate          # creates (if missing) / upgrades the schema, idempotent
+                                 # --dry-run previews; --no-backup skips the pre-rebuild snapshot
 ```
 If the user has an existing DB with memories and chose semantic search:
 `uv run brain.py reindex --full` (one-time, ~4 min per 1k memories).

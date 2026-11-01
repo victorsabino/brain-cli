@@ -2,8 +2,8 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "sqlite-vec>=0.1.6",
-#   "sentence-transformers>=3.0",  # only for `brain reindex` and embeddings on save
+#   "sqlite-vec>=0.1.6,<0.2",
+#   "sentence-transformers>=3.0,<6",  # only for `brain reindex` and embeddings on save
 # ]
 # ///
 """brain — personal knowledge CLI for ~/brain.db (v3).
@@ -50,6 +50,8 @@ CHUNK_HARD = 900    # hard split for pathological paragraphs
 # Lazy globals.
 _alias_cache: dict[str, str] | None = None
 _embed_model = None
+_embed_backend = "torch"
+EMBED_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 _vec_loaded = False
 
 
@@ -313,14 +315,18 @@ def get_embedder():
     try:
         from sentence_transformers import SentenceTransformer
     except ImportError:
+        _warn("sentence-transformers not installed; semantic search disabled "
+              "(pip install 'brain-cli[semantic]')")
         return None
     # Multilingual, 384-dim, ~470MB, handles PT/EN well.
-    model_name = "paraphrase-multilingual-MiniLM-L12-v2"
+    model_name = EMBED_MODEL_NAME
+    global _embed_backend
     if os.environ.get("BRAIN_EMBED_BACKEND", "").lower() == "onnx":
         try:
             import onnxruntime  # noqa: F401 — presence check only
             import optimum  # noqa: F401
             _embed_model = SentenceTransformer(model_name, backend="onnx")
+            _embed_backend = "onnx"
             return _embed_model
         except ImportError:
             _warn("BRAIN_EMBED_BACKEND=onnx but optimum/onnxruntime missing; "
@@ -421,6 +427,18 @@ def chunk_texts(title: str, content: str, anchor: str | None = None) -> list[str
     return [f"{head}\n{c}" if c else head for c in _split_chunks(content)][:CHUNK_CAP]
 
 
+def _record_embed_signature(conn: sqlite3.Connection) -> None:
+    """Remember which model+backend wrote the vectors (first writer wins), so
+    doctor can flag a later switch that would mix vector spaces. No commit."""
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO stats(key, value, updated_at) "
+            "VALUES ('embed_signature', ?, datetime('now'))",
+            (f"{EMBED_MODEL_NAME}|{_embed_backend}",))
+    except sqlite3.OperationalError:
+        pass
+
+
 def embed_memory(conn: sqlite3.Connection, memory_id: int, title: str, content: str,
                  anchor: str | None = None) -> bool:
     """Write chunked embeddings into memory_chunks (cosine vec0).
@@ -437,6 +455,7 @@ def embed_memory(conn: sqlite3.Connection, memory_id: int, title: str, content: 
     model = get_embedder()
     if model is None or not _vec_loaded:
         return False
+    _record_embed_signature(conn)
     texts = chunk_texts(title, content, anchor)
     try:
         vecs = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
@@ -2789,7 +2808,8 @@ def cmd_reindex(args) -> int:
 
     model = get_embedder()
     if model is None:
-        return _err("sentence-transformers not installed. Add it to inline deps and re-run via uv.")
+        return _err("sentence-transformers not installed (keyword-only mode). "
+                    "Install the extra: pip install 'brain-cli[semantic]', or run via `uv run brain.py`.")
 
     # Idempotent — vec extension is loaded, so create the chunk table if absent.
     conn.execute("""
@@ -2815,6 +2835,12 @@ def cmd_reindex(args) -> int:
         conn.commit()  # embed_memory no longer commits; keep reindex incremental
         if i % 50 == 0 or i == len(rows):
             print(f"  {i}/{len(rows)}")
+    if args.full and rows and get_embedder() is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO stats(key, value, updated_at) "
+            "VALUES ('embed_signature', ?, datetime('now'))",
+            (f"{EMBED_MODEL_NAME}|{_embed_backend}",))
+        conn.commit()
     print("✓ reindex complete")
     return 0
 
@@ -2838,6 +2864,9 @@ def cmd_doctor(args) -> int:
 
     active = {r["id"] for r in cursor.execute(
         "SELECT id FROM memories WHERE deleted_at IS NULL")}
+    # Soft-deleted memories keep their vectors (restorable); only rows whose
+    # memory row is GONE are orphans.
+    existing = {r["id"] for r in cursor.execute("SELECT id FROM memories")}
     has_chunks = _vec_loaded and table_exists("memory_chunks")
     has_vectors = _vec_loaded and table_exists("memory_vectors")
     chunked: set[int] = set()
@@ -2856,6 +2885,32 @@ def cmd_doctor(args) -> int:
     else:
         print("- vectors: check skipped (sqlite-vec or memory_chunks unavailable)")
 
+    # (a2) semantic search availability + embedding model/backend consistency.
+    if get_embedder() is None:
+        print("i semantic: DISABLED (sentence-transformers missing) — keyword-only search; "
+              "install with: pip install 'brain-cli[semantic]'")
+    elif not _vec_loaded:
+        print("i semantic: DISABLED (sqlite-vec failed to load) — keyword-only search")
+    else:
+        cur_sig = f"{EMBED_MODEL_NAME}|{_embed_backend}"
+        try:
+            row = cursor.execute(
+                "SELECT value FROM stats WHERE key = 'embed_signature'").fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        rec = row["value"] if row else None
+        if rec is None:
+            print(f"i embeddings: {cur_sig} (not recorded yet; recorded on next embed)")
+        elif rec.split("|")[0] != EMBED_MODEL_NAME:
+            problems += 1
+            print(f"✗ embeddings: vectors built with {rec}, now {cur_sig} — "
+                  "run `brain reindex --full` (mixed vector spaces)")
+        elif rec != cur_sig:
+            print(f"i embeddings: built with {rec}, now {cur_sig} (same model; "
+                  "parity-gated, reindex --full if results look off)")
+        else:
+            print(f"✓ embeddings: {cur_sig}")
+
     # (b) orphan chunk/vector rows — memory deleted or missing. Harmless to
     #     results (search re-filters) but orphan chunks waste KNN slots.
     #     Legacy memory_vectors orphans only matter when the legacy table is
@@ -2864,17 +2919,17 @@ def cmd_doctor(args) -> int:
     orphan_vectors: list[int] = []
     if has_chunks:
         orphan_chunks = [r["rowid"] for r in cursor.execute(
-            "SELECT rowid, memory_id FROM memory_chunks") if r["memory_id"] not in active]
+            "SELECT rowid, memory_id FROM memory_chunks") if r["memory_id"] not in existing]
     if has_vectors:
         orphan_vectors = [r["memory_id"] for r in cursor.execute(
-            "SELECT memory_id FROM memory_vectors") if r["memory_id"] not in active]
+            "SELECT memory_id FROM memory_vectors") if r["memory_id"] not in existing]
     if orphan_chunks or (orphan_vectors and not has_chunks):
         problems += len(orphan_chunks) + (0 if has_chunks else len(orphan_vectors))
         print(f"✗ orphans: {len(orphan_chunks)} chunk rows, "
-              f"{len(orphan_vectors)} legacy vector rows point at deleted/missing memories")
+              f"{len(orphan_vectors)} legacy vector rows point at memories that no longer exist")
     elif orphan_vectors:
         print(f"i orphans: {len(orphan_vectors)} legacy vector rows point at "
-              "deleted/missing memories (never read while chunks exist; --fix prunes)")
+              "nonexistent memories (never read while chunks exist; --fix prunes)")
     elif has_chunks or has_vectors:
         print("✓ orphans: none")
 
@@ -2958,10 +3013,53 @@ def cmd_doctor(args) -> int:
 
 
 def cmd_migrate(args) -> int:
-    """Run migration. Calls the migrate.py sibling script."""
-    from subprocess import run
+    """Run migration in-process. Source tree uses scripts/migrate.py; an installed
+    wheel ships the same file as the top-level module `brain_migrate`."""
+    import importlib.util
     here = Path(__file__).resolve().parent
-    return run([sys.executable, str(here / "scripts" / "migrate.py")]).returncode
+    src = here / "scripts" / "migrate.py"
+    if src.exists():
+        spec = importlib.util.spec_from_file_location("brain_migrate", src)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    else:
+        try:
+            import brain_migrate as mod
+        except ImportError:
+            return _err("migration runner not found (broken install?)")
+    mod.DB = DB  # same DB the rest of the CLI resolved
+    argv = []
+    if getattr(args, "dry_run", False):
+        argv.append("--dry-run")
+    if getattr(args, "no_backup", False):
+        argv.append("--no-backup")
+    return mod.main(argv)
+
+
+def cmd_backup(args) -> int:
+    """Consistent online snapshot via the sqlite backup API (WAL-safe), chmod 600."""
+    if not DB.exists():
+        return _err(f"{DB} not found")
+    dest = Path(args.dest).expanduser() if args.dest else DB.with_name(
+        f"{DB.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    if dest.exists():
+        return _err(f"{dest} already exists; refusing to overwrite")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    src = sqlite3.connect(DB)
+    out = sqlite3.connect(dest)
+    try:
+        src.backup(out)
+        ok = out.execute("PRAGMA integrity_check").fetchone()[0]
+    finally:
+        out.close()
+        src.close()
+    os.chmod(dest, 0o600)
+    if ok != "ok":
+        return _err(f"backup written to {dest} but integrity_check says: {ok}")
+    print(f"✓ backup → {dest} ({dest.stat().st_size} bytes, mode 600)")
+    return 0
 
 
 # Backwards-compat aliases for old `brain` script users.
@@ -3243,8 +3341,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_doctor)
 
     # migrate
-    s = sub.add_parser("migrate", help="Apply v3 schema migration")
+    s = sub.add_parser("migrate", help="Apply schema migration (creates the DB if missing)")
+    s.add_argument("--dry-run", action="store_true", help="show the plan, write nothing")
+    s.add_argument("--no-backup", action="store_true", help="skip the pre-rebuild backup")
     s.set_defaults(func=cmd_migrate)
+
+    # backup
+    s = sub.add_parser("backup", help="Consistent snapshot of the DB (sqlite backup API, mode 600)")
+    s.add_argument("dest", nargs="?", help="destination file (default: <db>.bak-<timestamp>)")
+    s.set_defaults(func=cmd_backup)
 
     # backwards compat
     s = sub.add_parser("query", help="(legacy) alias for `search`")
