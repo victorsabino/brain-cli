@@ -266,30 +266,56 @@ def _feedback_scores(conn: sqlite3.Connection, memory_ids: list[int]) -> dict[in
     return {k: v[0] for k, v in _feedback_stats(conn, memory_ids).items()}
 
 
-def _log_recall(conn: sqlite3.Connection, memory_ids: list[int]) -> None:
+def _recall_has_source(conn: sqlite3.Connection, create: bool = False) -> bool:
+    """recall_log.source distinguishes search hits from context/get surfacing.
+    Lazily added (like the other ensure_* helpers) so old DBs need no migrate."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(recall_log)")}
+    if "source" in cols:
+        return True
+    if not create:
+        return False
+    conn.execute("ALTER TABLE recall_log ADD COLUMN source TEXT")
+    return True
+
+
+def _log_recall(conn: sqlite3.Connection, memory_ids: list[int],
+                source: str = "context") -> None:
     """Record that these memories were surfaced into an agent's context.
 
     `brain reconcile` reads this as a re-extraction guard: a candidate fact
     that closely matches a recently-recalled memory is almost always the
-    agent re-saving its own injected context, not new knowledge.
+    agent re-saving its own injected context, not new knowledge. Rows from
+    `search` (source='search') are kept for implicit feedback but ignored by
+    that guard: searching for a fact is not injecting it.
     Best-effort — recall must never fail because logging did.
     """
     if not memory_ids:
         return
     try:
-        conn.executemany(
-            "INSERT INTO recall_log(memory_id) VALUES (?)",
-            [(m,) for m in memory_ids],
-        )
+        if _recall_has_source(conn, create=True):
+            conn.executemany(
+                "INSERT INTO recall_log(memory_id, source) VALUES (?, ?)",
+                [(m, source) for m in memory_ids],
+            )
+        elif source == "search":
+            return          # cannot tag it; an untagged row would poison the guard
+        else:
+            conn.executemany("INSERT INTO recall_log(memory_id) VALUES (?)",
+                             [(m,) for m in memory_ids])
         conn.commit()
     except sqlite3.OperationalError as e:
         _warn(f"recall_log write skipped ({e})")
 
 
-def _recently_recalled(conn: sqlite3.Connection, hours: int = 24) -> set[int]:
+def _recently_recalled(conn: sqlite3.Connection, hours: int = 24,
+                       include_search: bool = True) -> set[int]:
     try:
+        where = ""
+        if not include_search and _recall_has_source(conn):
+            where = " AND (source IS NULL OR source != 'search')"
         return {r[0] for r in conn.execute(
-            "SELECT DISTINCT memory_id FROM recall_log WHERE recalled_at > datetime('now', ?)",
+            "SELECT DISTINCT memory_id FROM recall_log WHERE recalled_at > datetime('now', ?)"
+            + where,
             (f"-{hours} hours",),
         )}
     except sqlite3.OperationalError:
@@ -1265,7 +1291,7 @@ def cmd_search(args) -> int:
                    compact=getattr(args, "compact", False))
     # Logged so the 24h re-extraction guard and implicit feedback also cover
     # search -> get flows, not only context.
-    _log_recall(conn, [r["id"] for _, r in top])
+    _log_recall(conn, [r["id"] for _, r in top], source="search")
     return 0
 
 
@@ -1816,7 +1842,7 @@ def _reconcile_decide(conn, cursor, title: str, content: str, args) -> dict:
         filter_params, no_semantic=getattr(args, "no_semantic", False), want_explain=True,
         floor=False,
     )
-    recalled = _recently_recalled(conn)
+    recalled = _recently_recalled(conn, include_search=False)
     neighbors = []
     for score, r in top:
         sim = (explain or {}).get(r["id"], {}).get("sim")
