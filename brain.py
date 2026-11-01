@@ -51,6 +51,7 @@ CHUNK_HARD = 900    # hard split for pathological paragraphs
 _alias_cache: dict[str, str] | None = None
 _embed_model = None
 _vec_loaded = False
+_vec_error: str | None = None   # why sqlite-vec failed to load (surfaced by harvest)
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -72,15 +73,17 @@ def connect(load_vec: bool = False) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.row_factory = sqlite3.Row
     if load_vec:
-        global _vec_loaded
+        global _vec_loaded, _vec_error
         try:
             import sqlite_vec
             conn.enable_load_extension(True)
             sqlite_vec.load(conn)
             conn.enable_load_extension(False)
             _vec_loaded = True
-        except Exception:
+            _vec_error = None
+        except Exception as e:
             _vec_loaded = False
+            _vec_error = f"{type(e).__name__}: {e}"
     return conn
 
 
@@ -803,6 +806,24 @@ Output ONLY a JSON array of candidate numbers, best first, no prose and no
 code fences. Include every number exactly once: [3, 1, 7, ...]"""
 
 
+def _run_claude(prompt: str, model: str, timeout: int):
+    """Headless `claude -p` on UNTRUSTED text, locked down: prompt on stdin (not
+    argv/ps), no tools, no MCP servers, and --bare (no hooks/CLAUDE.md/memory)
+    when an ANTHROPIC_API_KEY is available (--bare disables OAuth/keychain auth,
+    so it is skipped for subscription logins). Raises FileNotFoundError /
+    TimeoutExpired like subprocess.run."""
+    import subprocess
+    import tempfile
+    cmd = ["claude", "-p", "--model", model, "--tools", "", "--strict-mcp-config"]
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        cmd.append("--bare")
+    return subprocess.run(
+        cmd, input=prompt, capture_output=True, text=True, timeout=timeout,
+        cwd=tempfile.gettempdir(),  # neutral cwd: no project CLAUDE.md pulled in
+        env={**os.environ, "BRAIN_HARVEST": "1"},  # its Stop hook must not re-harvest
+    )
+
+
 def _rerank(query: str, scored: list, model: str, keep: int) -> list:
     """LLM re-rank of the top candidates. Returns a reordered `scored` list.
 
@@ -822,10 +843,7 @@ def _rerank(query: str, scored: list, model: str, keep: int) -> list:
         lines.append(f"{n}. [{r['type']}] {r['title']} — {abstract}")
     prompt = RERANK_PROMPT.format(query=query, candidates="\n".join(lines))
     try:
-        res = subprocess.run(["claude", "-p", prompt, "--model", model],
-                             capture_output=True, text=True, timeout=90,
-                             cwd=tempfile.gettempdir(),
-                             env={**os.environ, "BRAIN_HARVEST": "1"})
+        res = _run_claude(prompt, model, 90)
     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
         _warn(f"rerank skipped ({e})")
         return scored
@@ -1475,7 +1493,11 @@ def _reconcile_decide(conn, cursor, title: str, content: str, args) -> dict:
             "recalled_recently": r["id"] in recalled,
         })
 
-    best = neighbors[0] if neighbors else None
+    # Best = highest-similarity SCORED neighbour. neighbors[0] is the top hybrid
+    # (RRF) hit, which is not necessarily the most similar, and may be an
+    # FTS-only hit with no sim at all.
+    scored_n = [n for n in neighbors if isinstance(n.get("sim"), (int, float))]
+    best = max(scored_n, key=lambda n: n["sim"]) if scored_n else (neighbors[0] if neighbors else None)
     best_sim = (best or {}).get("sim") or 0.0
     if exact:
         suggestion, reason, target = "noop", f"exact content_hash duplicate of {exact['uid']}", exact["uid"]
@@ -1492,9 +1514,11 @@ def _reconcile_decide(conn, cursor, title: str, content: str, args) -> dict:
         suggestion, reason, target = "update", (
             f"{best['uid']} covers the same topic (sim {best_sim:.2f}) — "
             f"`brain update {best['uid']} --append \"...\"`"), best["uid"]
-    elif best and (best_sim >= SIM_REVIEW or best["sim"] is None):
+    elif best and (best_sim >= SIM_REVIEW or not scored_n):
+        # Unscored (FTS-only) neighbours force review only when NO neighbour
+        # has a similarity; one unscored hit must not veto a scored "add".
         suggestion, reason, target = "review", (
-            "close neighbors exist" + ("" if best["sim"] is not None else
+            "close neighbors exist" + ("" if scored_n else
             " (semantic unavailable — FTS neighbors only)") +
             " — read them and pick update / save / invalidate"), None
     else:
@@ -1554,6 +1578,7 @@ def cmd_reconcile(args) -> int:
 
 # ── harvest (automatic extraction from agent transcripts) ───────────────────
 
+HARVEST_MAX_CANDIDATES = 5   # per run; extras are queued for review, not dropped
 HARVEST_MAX_DELTA = 60_000  # chars of conversation per extraction call (newest kept)
 
 HARVEST_PROMPT = """You are a memory-extraction gate for a personal knowledge DB. Below is the
@@ -1642,13 +1667,8 @@ def _judge_durability(cands: list[dict], model: str) -> set[int]:
              "content": (c.get("content") or "")[:700], "project": c.get("project")}
             for n, c in enumerate(batch)
         ], ensure_ascii=False, indent=1)
-        env = {**os.environ, "BRAIN_HARVEST": "1"}
         try:
-            r = subprocess.run(
-                ["claude", "-p", JUDGE_PROMPT.format(items=payload), "--model", model],
-                capture_output=True, text=True, timeout=300,
-                cwd=tempfile.gettempdir(), env=env,
-            )
+            r = _run_claude(JUDGE_PROMPT.format(items=payload), model, 300)
         except (FileNotFoundError, subprocess.TimeoutExpired) as e:
             _warn(f"judge batch @{start} failed ({e}) — keeping all of it")
             continue
@@ -1678,10 +1698,69 @@ def _judge_durability(cands: list[dict], model: str) -> set[int]:
     return junk
 
 
-def _review_load(path: Path) -> list[dict]:
-    """Read the queue. Skips malformed lines rather than dying — this file is
-    appended to by a background hook and a single bad line must not block the
-    whole backlog."""
+def ensure_review_table(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS review_queue (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            candidate  TEXT NOT NULL,
+            packet     TEXT NOT NULL
+        )
+    """)
+
+
+def _review_insert(conn: sqlite3.Connection, candidate: dict, packet: dict) -> None:
+    """Queue one ambiguous candidate. Does NOT commit — harvest commits it in
+    the same transaction as the watermark."""
+    conn.execute("INSERT INTO review_queue(candidate, packet) VALUES (?, ?)",
+                 (json.dumps(candidate, ensure_ascii=False, default=str),
+                  json.dumps(packet, ensure_ascii=False, default=str)))
+
+
+def _review_import_jsonl(conn: sqlite3.Connection, path: Path) -> int:
+    """One-time import of the legacy harvest-review.jsonl into review_queue.
+    The file is atomically renamed first, so a concurrent legacy appender
+    either lands before the rename (imported) or recreates a fresh file
+    (imported next time); nothing is rewritten in place."""
+    staging = path.with_name(path.name + ".importing")
+    if path.exists() and not staging.exists():
+        try:
+            path.rename(staging)
+        except OSError:
+            return 0
+    if not staging.exists():
+        return 0
+    n = bad = 0
+    for line in staging.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+            _review_insert(conn, d.get("candidate") or {}, d.get("packet") or {})
+            n += 1
+        except (json.JSONDecodeError, AttributeError):
+            bad += 1
+    conn.commit()
+    staging.replace(path.with_name(path.name + ".imported"))
+    if bad:
+        _warn(f"{bad} malformed line(s) in {path} skipped")
+    return n
+
+
+def _review_load(conn: sqlite3.Connection) -> list[dict]:
+    items = []
+    for r in conn.execute("SELECT id, candidate, packet FROM review_queue ORDER BY id"):
+        try:
+            items.append({"_id": r["id"], "candidate": json.loads(r["candidate"]),
+                          "packet": json.loads(r["packet"])})
+        except ValueError:
+            _warn(f"review_queue row {r['id']} has bad JSON — skipped")
+    return items
+
+
+def _review_load_file(path: Path) -> list[dict]:
+    """Explicit `--file` mode only: operate on a standalone jsonl queue."""
     items, bad = [], 0
     if not path.exists():
         return []
@@ -1691,7 +1770,7 @@ def _review_load(path: Path) -> list[dict]:
             continue
         try:
             d = json.loads(line)
-            d["_line"] = i
+            d["_id"] = i
             items.append(d)
         except json.JSONDecodeError:
             bad += 1
@@ -1700,14 +1779,21 @@ def _review_load(path: Path) -> list[dict]:
     return items
 
 
-def _review_rewrite(path: Path, keep: list[dict]) -> None:
-    """Atomic rewrite (same pattern as the rest of the file's writes)."""
+def _review_delete_file(path: Path, items: list[dict], ids) -> None:
+    gone = set(ids)
     tmp = path.with_suffix(".jsonl.tmp")
     with open(tmp, "w") as f:
-        for d in keep:
-            d.pop("_line", None)
-            f.write(json.dumps(d, ensure_ascii=False) + "\n")
+        for d in items:
+            if d["_id"] not in gone:
+                f.write(json.dumps({k: v for k, v in d.items() if k != "_id"},
+                                   ensure_ascii=False) + "\n")
     tmp.replace(path)
+
+
+def _review_delete(conn: sqlite3.Connection, ids) -> None:
+    """Delete exactly the given rows — rows appended meanwhile are untouched."""
+    conn.executemany("DELETE FROM review_queue WHERE id = ?", [(i,) for i in ids])
+    conn.commit()
 
 
 def cmd_review(args) -> int:
@@ -1726,9 +1812,21 @@ def cmd_review(args) -> int:
     conn = connect(load_vec=True)
     cursor = conn.cursor()
     path = Path(args.file) if args.file else REVIEW_PATH
-    items = _review_load(path)
+    ensure_review_table(conn)
+    fmode = bool(args.file)       # explicit --file = standalone jsonl queue, not the DB
+    if not fmode and DB == Path.home() / "brain.db":
+        imported = _review_import_jsonl(conn, path)
+        if imported:
+            print(f"imported {imported} legacy candidate(s) from {path}", file=sys.stderr)
+    items = _review_load_file(path) if fmode else _review_load(conn)
+
+    def delete_ids(ids) -> None:
+        if fmode:
+            _review_delete_file(path, items, ids)
+        else:
+            _review_delete(conn, ids)
     if not items:
-        print(f"review queue empty ({path})")
+        print("review queue empty")
         return 0
 
     def best_sim(d: dict) -> float:
@@ -1739,7 +1837,7 @@ def cmd_review(args) -> int:
     if args.clear:
         if not args.yes:
             return _err(f"--clear drops all {len(items)} queued candidates; re-run with --yes")
-        _review_rewrite(path, [])
+        delete_ids([d["_id"] for d in items])
         print(f"cleared {len(items)} queued candidate(s)")
         return 0
 
@@ -1768,13 +1866,14 @@ def cmd_review(args) -> int:
                 return _err("update failed; queue left untouched")
         else:
             return _err("--action must be drop|save|update")
-        _review_rewrite(path, [x for i, x in enumerate(items) if i != idx])
+        delete_ids([d["_id"]])
         print(f"resolved #{idx} ({args.action}) — {len(items) - 1} left in queue")
         return 0
 
     if args.auto:
         # Pass 1 — DUPLICATION (reconcile, no LLM). Splits the queue three ways.
         dropped = 0
+        remove_ids: list[int] = []              # queue rows fully handled
         savable: list[tuple[dict, dict]] = []   # (queue entry, candidate)
         ambiguous: list[tuple[dict, dict]] = []
         for d in items:
@@ -1783,6 +1882,7 @@ def cmd_review(args) -> int:
             content = (cand.get("content") or "").strip()
             if not title:
                 dropped += 1          # unusable entry
+                remove_ids.append(d["_id"])
                 continue
             # re-decide against the CURRENT db — most of this backlog was
             # queued weeks ago and the neighbourhood has moved since
@@ -1796,6 +1896,7 @@ def cmd_review(args) -> int:
                     sim = max(sim, n["sim"])
             if packet["suggestion"] == "noop" or sim >= AUTO_DROP_SIM:
                 dropped += 1
+                remove_ids.append(d["_id"])
             elif packet["suggestion"] == "add" and sim <= AUTO_KEEP_SIM:
                 savable.append((d, cand))
             else:
@@ -1818,9 +1919,11 @@ def cmd_review(args) -> int:
         for i, (d, cand) in enumerate(savable):
             if i in judged_junk_save:
                 dropped += 1
+                remove_ids.append(d["_id"])
                 continue
             if args.dry_run:
                 saved += 1
+                remove_ids.append(d["_id"])
                 continue
             if cmd_save(_save_ns(
                 type=cand.get("type", "note"), title=cand.get("title", "").strip(),
@@ -1829,11 +1932,13 @@ def cmd_review(args) -> int:
                 tags=cand.get("tags") or [], anchor=cand.get("anchor"),
             )) == 0:
                 saved += 1
+                remove_ids.append(d["_id"])
             else:
                 keep.append(d)        # save failed → leave it queued, retry later
         for i, (d, _cand) in enumerate(ambiguous):
             if i in judged_junk_amb:
                 dropped += 1
+                remove_ids.append(d["_id"])
                 continue
             keep.append(d)
 
@@ -1843,7 +1948,7 @@ def cmd_review(args) -> int:
             print(f"DRY RUN: would drop {dropped}{judged_note}, save {saved}, "
                   f"leave {len(keep)} for manual review (of {len(items)})")
             return 0
-        _review_rewrite(path, keep)
+        delete_ids(remove_ids)   # by id: concurrent appends survive
         print(f"auto-triage: dropped {dropped}{judged_note}, saved {saved} durable+new, "
               f"{len(keep)} still need a human (of {len(items)})")
         return 0
@@ -1854,7 +1959,7 @@ def cmd_review(args) -> int:
         s = best_sim(d)
         buckets["near-dup (≥0.90)" if s >= AUTO_DROP_SIM else
                 "looks new (≤0.72)" if s <= AUTO_KEEP_SIM else "ambiguous"] += 1
-    print(f"review queue: {len(items)} candidate(s) — {path}")
+    print(f"review queue: {len(items)} candidate(s)")
     for k, v in buckets.items():
         print(f"  {k:<20} {v}")
     print(f"\n  brain review --auto            resolve the {buckets['near-dup (≥0.90)'] + buckets['looks new (≤0.72)']} unambiguous ones")
@@ -1927,12 +2032,8 @@ def cmd_anchor(args) -> int:
              "content": (r["content"] or "")[:400], "project": r["project"]}
             for n, r in enumerate(batch)
         ], ensure_ascii=False, indent=1)
-        env = {**os.environ, "BRAIN_HARVEST": "1"}
         try:
-            res = subprocess.run(
-                ["claude", "-p", ANCHOR_PROMPT.format(items=payload), "--model", args.model],
-                capture_output=True, text=True, timeout=300,
-                cwd=tempfile.gettempdir(), env=env)
+            res = _run_claude(ANCHOR_PROMPT.format(items=payload), args.model, 300)
         except (FileNotFoundError, subprocess.TimeoutExpired) as e:
             _warn(f"anchor batch @{start} failed ({e}) — left unanchored")
             failed += len(batch)
@@ -2378,12 +2479,16 @@ def ensure_harvest_table(conn: sqlite3.Connection) -> None:
     """)
 
 
-def _transcript_delta(path: Path, offset: int) -> tuple[str, int]:
+def _transcript_delta(path: Path, offset: int,
+                      max_chars: int = HARVEST_MAX_DELTA) -> tuple[str, int]:
     """Clean USER/ASSISTANT text from JSONL bytes past `offset`.
 
     Only consumes up to the last complete line — a transcript mid-write never
     corrupts the watermark. Tool calls/results are dropped: facts live in the
     prose, and tool dumps are exactly the noise Mem0's junk audit drowned in.
+    Stops consuming once ~`max_chars` of text is collected and returns the
+    offset of the last line it actually used, so the remainder is picked up by
+    the next run instead of being skipped past the watermark.
     """
     size = path.stat().st_size
     if size <= offset:
@@ -2398,8 +2503,13 @@ def _transcript_delta(path: Path, offset: int) -> tuple[str, int]:
     new_offset = offset + len(raw)
 
     out = []
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        line = line.strip()
+    total = used = 0
+    for rawline in raw.splitlines(keepends=True):
+        if total >= max_chars:
+            new_offset = offset + used
+            break
+        used += len(rawline)
+        line = rawline.decode("utf-8", errors="replace").strip()
         if not line:
             continue
         try:
@@ -2419,22 +2529,51 @@ def _transcript_delta(path: Path, offset: int) -> tuple[str, int]:
         if not text or text.startswith("<system-reminder"):
             continue
         out.append(f"{'USER' if d['type'] == 'user' else 'ASSISTANT'}: {text}")
+        total += len(text) + 12
     return "\n\n".join(out), new_offset
+
+
+_PROJECT_ROOT_DIRS = {"documents", "desktop", "developer", "projects", "src", "code",
+                      "work", "repos", "dev"}
+
+
+def _transcript_project(path: Path) -> str:
+    """Project slug for a transcript. Prefers the `cwd` recorded in the JSONL
+    (basename, agent-worktree suffix stripped); falls back to the Claude Code
+    dir name (-Users-me-Documents-brain-cli -> brain-cli). Never just the last
+    dash-segment: that turned brain-cli into `cli`."""
+    try:
+        with open(path, "rb") as f:
+            for _ in range(60):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(cwd, str) and cwd:
+                    cwd = cwd.split("/.claude/")[0].rstrip("/")
+                    name = cwd.rsplit("/", 1)[-1]
+                    if name:
+                        return name
+    except OSError:
+        pass
+    parts = [x for x in path.parent.name.split("-") if x]
+    # drop leading "Users", "<user>", then a well-known projects root dir
+    if len(parts) > 2 and parts[0].lower() == "users":
+        parts = parts[2:]
+        if len(parts) > 1 and parts[0].lower() in _PROJECT_ROOT_DIRS:
+            parts = parts[1:]
+    return "-".join(parts) or "general"
 
 
 def _extract_candidates(prompt: str, model: str) -> list[dict] | None:
     """One headless `claude -p` call → candidate facts. None = call failed
     (caller must NOT advance the watermark); [] = nothing worth saving."""
     import subprocess
-    import tempfile
-    env = {**os.environ, "BRAIN_HARVEST": "1"}  # its Stop hook must not re-harvest
     try:
-        r = subprocess.run(
-            ["claude", "-p", prompt, "--model", model],
-            capture_output=True, text=True, timeout=240,
-            cwd=tempfile.gettempdir(),  # neutral cwd: no project CLAUDE.md pulled in
-            env=env,
-        )
+        r = _run_claude(prompt, model, 240)
     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
         _warn(f"claude extraction failed: {e}")
         return None
@@ -2468,9 +2607,24 @@ def cmd_harvest(args) -> int:
     if not path.exists():
         return _err(f"transcript not found: {path}")
 
+    # One harvest per transcript at a time (hook + manual run, two sessions):
+    # without this both read the same watermark and double-process the delta.
+    import fcntl
+    lock_dir = DB.with_name(DB.name + ".locks")   # per-DB, so scratch DBs stay isolated
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_f = open(lock_dir / (hashlib.sha1(str(path).encode()).hexdigest()[:16] + ".lock"), "w")
+    try:
+        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("harvest already running for this transcript - skipped")
+        return 0
+
     conn = connect(load_vec=True)
     cursor = conn.cursor()
     ensure_harvest_table(conn)
+    ensure_review_table(conn)
+    if DB == Path.home() / "brain.db":     # legacy queue belongs to the default DB only
+        _review_import_jsonl(conn, REVIEW_PATH)
     row = cursor.execute(
         "SELECT byte_offset FROM harvest_state WHERE path = ?", (str(path),)
     ).fetchone()
@@ -2482,16 +2636,23 @@ def cmd_harvest(args) -> int:
         # they're worth one extraction call.
         print(f"delta {len(text)} chars < {args.min_delta} — skipped (accumulating)")
         return 0
-    if len(text) > HARVEST_MAX_DELTA:
+    # (_transcript_delta already capped the text and stopped new_offset at the
+    # last line it used - the rest is harvested on the next run.)
+    if len(text) > HARVEST_MAX_DELTA:       # a single oversized message
         text = text[-HARVEST_MAX_DELTA:]
 
-    # Project hint from Claude Code's transcript dir naming (-Users-x-Documents-foo).
-    project = args.project or path.parent.name.split("-")[-1] or "general"
+    project = args.project or _transcript_project(path)
 
     if args.dry_run:
         print(HARVEST_PROMPT.format(project=project, conversation=text))
         print(f"\n[dry-run] {len(text)} chars would be sent to model '{args.model}'")
         return 0
+
+    if not args.no_semantic and not _vec_loaded:
+        # Reconciling without vectors degrades dedup to FTS-only and floods the
+        # review queue; refuse BEFORE spending an LLM call, watermark untouched.
+        return _err(f"sqlite-vec not loaded ({_vec_error or 'unknown reason'}) - "
+                    "watermark unchanged; fix the install or pass --no-semantic")
 
     candidates = _extract_candidates(
         HARVEST_PROMPT.format(project=project, conversation=text), args.model)
@@ -2499,8 +2660,8 @@ def cmd_harvest(args) -> int:
         return _err("extraction call failed — watermark unchanged, will retry next run")
 
     added, noops, queued = [], [], []
-    review_path = Path.home() / ".config/brain/harvest-review.jsonl"
-    for c in candidates[:5]:
+    pending_review: list[tuple[dict, dict]] = []
+    for n_c, c in enumerate(candidates):
         title = str(c.get("title", "")).strip()
         content = str(c.get("content", "")).strip()
         if not title:
@@ -2514,6 +2675,13 @@ def cmd_harvest(args) -> int:
             identity=None,
             no_semantic=args.no_semantic, no_embed=False,
         )
+        if n_c >= HARVEST_MAX_CANDIDATES:
+            # Over the per-run cap: queue for review instead of dropping.
+            pending_review.append((vars(ns) | {"tags": ns.tags}, {
+                "suggestion": "review", "neighbors": [],
+                "reason": f"beyond per-run cap of {HARVEST_MAX_CANDIDATES}"}))
+            queued.append(title)
+            continue
         packet = _reconcile_decide(conn, cursor, title, content, ns)
         if packet["suggestion"] == "add":
             rc = cmd_save(_save_ns(
@@ -2523,13 +2691,13 @@ def cmd_harvest(args) -> int:
         elif packet["suggestion"] == "noop":
             noops.append(title)
         else:  # update / review — a human or interactive agent should decide
-            review_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(review_path, "a") as f:
-                f.write(json.dumps({"candidate": vars(ns) | {"tags": ns.tags},
-                                    "packet": packet}, ensure_ascii=False,
-                                   default=str) + "\n")
+            pending_review.append((vars(ns) | {"tags": ns.tags}, packet))
             queued.append(title)
 
+    # Queue rows + watermark commit together: a crash can't leave one without
+    # the other.
+    for cand_d, packet in pending_review:
+        _review_insert(conn, cand_d, packet)
     cursor.execute(
         "INSERT INTO harvest_state(path, byte_offset, last_run) VALUES (?, ?, datetime('now')) "
         "ON CONFLICT(path) DO UPDATE SET byte_offset = ?, last_run = datetime('now')",
@@ -2539,7 +2707,7 @@ def cmd_harvest(args) -> int:
 
     print(f"harvest: {len(candidates)} candidate(s) → {len(added)} added, "
           f"{len(noops)} noop, {len(queued)} queued for review"
-          + (f" ({review_path})" if queued else ""))
+          + (" (brain review)" if queued else ""))
     return 0
 
 
@@ -3129,7 +3297,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--uid", help="with --resolve --action update: merge target")
     s.add_argument("--clear", action="store_true", help="drop the whole queue (needs --yes)")
     s.add_argument("--yes", action="store_true")
-    s.add_argument("--file", help="queue path (default ~/.config/brain/harvest-review.jsonl)")
+    s.add_argument("--file", help="operate on a standalone jsonl queue instead of the DB queue "
+                        "(the legacy ~/.config/brain/harvest-review.jsonl is auto-imported once)")
     s.add_argument("--no-semantic", action="store_true")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_review)
