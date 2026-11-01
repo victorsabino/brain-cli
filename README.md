@@ -83,7 +83,13 @@ uv run brain.py reindex --full        # chunked embeddings, ~4min for 1.3K memor
 
 # or system python:
 pip3 install --break-system-packages sqlite-vec sentence-transformers
-python3 scripts/migrate.py
+python3 brain.py migrate
+
+# or installed: `pip install 'brain-cli[semantic]'` (plain `pip install brain-cli` = keyword-only
+# search; `[onnx]` adds the faster-loading ONNX backend). `brain doctor` reports which mode you are in.
+
+# snapshot before risky work (WAL-safe, mode 600):
+brain backup                          # -> ~/brain.db.bak-<timestamp>
 ln -sf $PWD/brain.py ~/bin/brain
 ```
 
@@ -183,6 +189,9 @@ overflow). A repeated query skips the embedding model entirely — it is not
 even lazy-loaded — so repeats run in tens of milliseconds instead of paying
 the ~5–10s model cold start. Novel queries still load the model once per
 process.
+
+Model-load latency: a repeated query is served from the `query_cache` table and never loads the
+model; only novel queries pay the load (no daemon by design).
 
 ### Optional ONNX backend
 

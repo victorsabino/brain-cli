@@ -1,7 +1,8 @@
 # Packaging only — `uv run brain.py` keeps using the inline script metadata
 # at the top of brain.py (uv prefers PEP 723 inline deps for direct script
 # runs). This file exists so `pip install .` / `uv tool install .` give a
-# `brain` entry point. Keep deps in sync with the inline block.
+# `brain` entry point. Keep deps in sync with the inline block
+# (the inline block keeps sentence-transformers so `uv run brain.py` is semantic out of the box).
 
 [build-system]
 requires = ["hatchling"]
@@ -15,9 +16,14 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
-  "sqlite-vec>=0.1.6",
-  "sentence-transformers>=3.0",
+  "sqlite-vec>=0.1.6,<0.2",
 ]
+
+[project.optional-dependencies]
+# Without this extra brain runs keyword-only (FTS5); `doctor` reports it.
+semantic = ["sentence-transformers>=3.0,<6"]
+# Faster model load. Requires `semantic`. Enable with BRAIN_EMBED_BACKEND=onnx.
+onnx = ["sentence-transformers>=3.0,<6", "optimum[onnxruntime]"]
 
 [project.scripts]
 brain = "brain:main"
@@ -25,6 +31,11 @@ brain = "brain:main"
 # Single top-level module (no package dir) — ship just brain.py in the wheel.
 [tool.hatch.build.targets.wheel]
 only-include = ["brain.py"]
+
+# `brain migrate` loads this as the top-level module `brain_migrate` when
+# scripts/ is absent (installed wheel).
+[tool.hatch.build.targets.wheel.force-include]
+"scripts/migrate.py" = "brain_migrate.py"
 
 [tool.hatch.build.targets.sdist]
 include = ["brain.py", "scripts", "migrations", "tests", "README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"]

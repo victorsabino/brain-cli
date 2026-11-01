@@ -229,6 +229,36 @@ TYPE_ALIASES = [
 ]
 
 
+# Pre-v3 base tables. A fresh install has no DB at all, so migrate creates these
+# (IF NOT EXISTS — never touches an existing DB's tables) before layering v3 on.
+BASE_SQL = """
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid TEXT UNIQUE NOT NULL,
+  type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  content TEXT,
+  project TEXT,
+  area TEXT,
+  tags TEXT,
+  source_file TEXT,
+  status TEXT,
+  priority TEXT,
+  energy TEXT,
+  points INTEGER,
+  metadata TEXT,
+  created_at DATETIME DEFAULT (datetime('now')),
+  updated_at DATETIME DEFAULT (datetime('now')),
+  completed_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS stats (
+  key TEXT PRIMARY KEY,
+  value TEXT,
+  updated_at DATETIME DEFAULT (datetime('now'))
+);
+"""
+
+
 def open_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB)
     conn.execute("PRAGMA trusted_schema = ON")
@@ -482,19 +512,27 @@ def backup_db(conn: sqlite3.Connection) -> Path:
     return dest
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="brain v3 migration runner (idempotent)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print what would run and exit without writing")
     ap.add_argument("--no-backup", action="store_true",
                     help="skip the pre-destructive-step DB backup")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if not DB.exists():
-        print(f"✗ {DB} does not exist. Aborting.", file=sys.stderr)
-        return 1
+        if args.dry_run:
+            print(f"→ dry-run: {DB} does not exist; migrate would create it "
+                  "(base tables + full v3 schema). No changes written.")
+            return 0
+        print(f"→ {DB} does not exist; creating a fresh database")
+        DB.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(DB, os.O_CREAT | os.O_WRONLY, 0o600)  # private from birth
+        os.close(fd)
 
     conn = open_db()
+    conn.executescript(BASE_SQL)  # no-op on existing DBs
+    conn.commit()
 
     # Forward-compatibility guard: never run an old migrator on a newer DB.
     db_version = read_schema_version(conn)
